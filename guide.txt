@@ -1,0 +1,255 @@
+Full Guide: Building a Multilingual Human-like Instagram AI Reply System
+
+---
+
+# 1. Overview
+
+This system automatically responds to Instagram DMs and comments in a human-like, multilingual way. It uses:
+
+* **Provider-6/gpt-5-nano** (via A4F) for AI reply + sentiment/emotion detection
+* **Provider-3/text-embedding-ada-002** (via A4F) for knowledge retrieval (RAG)
+* **Supabase**: DB + Auth + pgvector + Edge Functions
+* **Next.js + Tailwind**: dashboard for review, analytics, and persona control
+
+Features:
+
+* Multi-turn context handling
+* Persona-driven responses
+* Emotion and sentiment detection
+* Auto vs draft decision for human review
+* Multilingual support (reply in same language as user)
+* RAG integration for knowledge grounding
+* Analytics and feedback tracking
+* GDPR/CCPA compliance hooks
+* Scalable, serverless architecture
+
+---
+
+# 2. Database Schema (Supabase)
+
+## Tables
+
+### 1. brands
+
+* id (uuid, PK)
+* name (text)
+* persona\_config (jsonb)
+* created\_at (timestamp)
+
+### 2. conversations
+
+* id (uuid, PK)
+* brand\_id (uuid, FK)
+* user\_id (text)
+* last\_interactions (jsonb) // last 3-5 messages
+* sentiment\_trend (jsonb)
+* created\_at (timestamp)
+
+### 3. messages
+
+* id (uuid, PK)
+* conversation\_id (uuid, FK)
+* sender\_type (enum: user/ai/human)
+* content (text)
+* language (text)
+* sentiment (enum: positive/neutral/negative)
+* emotion (enum: joy/sadness/anger/frustration/fear/neutral)
+* processed\_by (enum: ai/human)
+* feedback (enum: thumbs\_up/thumbs\_down/null)
+* created\_at (timestamp)
+
+### 4. kb\_docs
+
+* id (uuid, PK)
+* brand\_id (uuid, FK)
+* content (text)
+* embedding (vector) // text-embedding-ada-002
+* metadata (jsonb)
+* created\_at (timestamp)
+
+### 5. review\_queue
+
+* id (uuid, PK)
+* message\_id (uuid, FK)
+* priority (int)
+* created\_at (timestamp)
+
+---
+
+# 3. Supabase Edge Function Skeleton (Node.js / Deno)
+
+```javascript
+// supabase/functions/webhook/index.js
+export async function handler(req, res) {
+  const body = await req.json();
+
+  // 1. Validate Instagram webhook signature
+
+  // 2. Log incoming message to Supabase messages table
+  const userMessage = body.message;
+
+  // 3. Detect language (optional: small library or GPT auto-detect)
+  const detectedLanguage = await detectLanguage(userMessage); // e.g., 'Hindi'
+
+  // 4. Embed incoming message using text-embedding-ada-002
+  const embedding = await getEmbedding(userMessage);
+
+  // 5. Retrieve top KB snippets from Supabase pgvector
+  const kbSnippets = await retrieveKB(embedding);
+
+  // 6. Construct GPT-5 Nano prompt with Option 2 approach
+  const prompt = `You are the brand assistant for [Brand Name].
+User language: ${detectedLanguage}.
+Analyze sentiment and emotion, then reply in the same language.
+Tone: Friendly, empathetic, concise.
+Context:
+${getLastMessages(body.user_id)}
+Knowledge Base:
+${kbSnippets}
+User message:
+${userMessage}
+Respond with the reply, and include JSON fields for sentiment and emotion.`;
+
+  // 7. Call GPT-5 Nano (Provider-6)
+  const aiResponse = await callGPT5Nano(prompt);
+
+  // 8. Parse AI response (extract reply text + sentiment + emotion)
+  const { replyText, sentiment, emotion } = parseAIResponse(aiResponse);
+
+  // 9. Decide auto-send vs draft
+  if (sentiment === 'negative' || emotion === 'frustration' || emotion === 'anger') {
+      await queueForHumanReview(replyText, body.user_id);
+      processedBy = 'human';
+  } else {
+      await sendReplyToInstagram(replyText, body.user_id);
+      processedBy = 'ai';
+  }
+
+  // 10. Save message, sentiment, emotion, processedBy to Supabase
+  await logMessage(body.user_id, replyText, detectedLanguage, sentiment, emotion, processedBy);
+
+  res.status(200).send({ status: 'ok' });
+}
+```
+
+---
+
+# 4. RAG Integration (Provider-3 text-embedding-ada-002)
+
+1. Precompute embeddings for all KB docs per brand:
+
+```javascript
+const embedding = await getEmbedding(kbContent);
+// Store in Supabase pgvector along with metadata
+```
+
+2. On incoming message, generate embedding → similarity search:
+
+```javascript
+const topSnippets = await supabase
+  .from('kb_docs')
+  .select('content')
+  .order('embedding <=> userEmbedding') // nearest neighbor
+  .limit(5);
+```
+
+3. Include these snippets in GPT prompt.
+
+---
+
+# 5. Multilingual Handling
+
+* Detect language of user message (optional or GPT auto-detect)
+* Include detected language in GPT prompt
+* GPT-5 Nano will reply in same language, respecting brand persona
+* Fallback: default to English if language is ambiguous
+
+---
+
+# 6. Auto vs Draft Decision
+
+* Sentiment/emotion drives the decision:
+
+  * Negative / Frustration / Anger → queue for human review
+  * Positive / Neutral → auto-send
+* Log all decisions for analytics and future improvements
+
+---
+
+# 7. Dashboard (Next.js + Tailwind)
+
+* **Inbox**: DMs + comments with AI reply + sentiment + emotion
+* **Draft review panel**: approve/edit AI-suggested replies
+* **Persona settings**: tone, emoji usage, style
+* **Analytics**:
+
+  * CSAT (thumbs up/down)
+  * Sentiment trends
+  * Response times
+  * Auto vs human accuracy
+
+---
+
+# 8. Analytics & Feedback
+
+* Store thumbs up/down feedback in `messages.feedback`
+* Track response times and sentiment over time
+* Generate charts with Recharts or ApexCharts in dashboard
+
+---
+
+# 9. Safety & Compliance
+
+* Sensitive topic detection → auto-draft
+* GDPR/CCPA deletion hooks → delete conversation + embeddings on request
+* PII filtering before sending text to AI
+* Retry/backoff logic for Instagram API to respect rate limits
+
+---
+
+# 10. Workflow Summary
+
+```
+Incoming DM/Comment
+    │
+    ▼
+Supabase Edge Function
+  - Validate & log
+  - Detect language
+  - Embed + retrieve KB snippets
+  - Construct GPT-5 Nano prompt (Option 2)
+  - Call GPT-5 Nano → reply + sentiment/emotion
+  - Auto vs Draft decision
+    ├─ Auto: Send DM/comment
+    └─ Draft: Queue for human review
+  - Log message, sentiment, emotion, feedback
+    │
+    ▼
+Dashboard
+  - Review drafts
+  - Adjust persona
+  - Track analytics
+```
+
+---
+
+# 11. Next Steps
+
+1. Setup Supabase project (DB, Auth, pgvector)
+2. Deploy Edge Function webhook
+3. Populate KB docs + generate embeddings
+4. Implement GPT-5 Nano orchestration prompt
+5. Build Next.js dashboard
+6. Test multi-language DMs/comments
+7. Fine-tune prompts for tone, empathy, and brand persona
+
+---
+
+This guide gives you a **ready-to-build blueprint** for your Instagram AI reply system with:
+
+* Multilingual support
+* Human-like persona
+* Sentiment/emotion detection
+* RAG knowledge grounding
+* Auto vs draft decision
+* Analytics, safety, and compliance features
